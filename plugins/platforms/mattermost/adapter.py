@@ -21,12 +21,15 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import aiohttp
+
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.helpers import MessageDeduplicator
 from gateway.platforms.base import (
     BasePlatformAdapter,
     MessageEvent,
     MessageType,
+    ProcessingOutcome,
     SendResult,
 )
 
@@ -140,8 +143,28 @@ class MattermostAdapter(BasePlatformAdapter):
             or os.getenv("MATTERMOST_REPLY_MODE", "off")
         ).lower()
 
+        # Emoji reaction added to each inbound post so the user gets
+        # immediate "seen / working on it" feedback. Empty string disables.
+        # Environment: MATTERMOST_ACK_EMOJI (e.g. "eyes" or "runner_current").
+        self._ack_emoji: str = (
+            config.extra.get("ack_emoji", "")
+            or os.getenv("MATTERMOST_ACK_EMOJI", "")
+        ).strip()
+
         self._last_post_status: Optional[int] = None
         self._last_post_error: str = ""
+
+        # Track last inbound post per chat (for optional-message_id reactions).
+        self._last_inbound_by_chat: Dict[str, str] = {}
+        # Remember the emoji we last reacted per post so removal can retract it.
+        self._reacted_emoji_by_post: Dict[str, str] = {}
+
+        # Model-judging reaction lifecycle: map current in-flight inbound post
+        # per chat, and the set of posts that actually got a real reply, so
+        # on_processing_complete can tell "replied" (✅) from "chose silence"
+        # (🤐) and swap the 👀 reading reaction accordingly.
+        self._processing_post_by_chat: Dict[str, str] = {}
+        self._replied_posts: set = set()
 
         # Dedup cache (prevent reprocessing)
         self._dedup = MessageDeduplicator()
@@ -411,6 +434,13 @@ class MattermostAdapter(BasePlatformAdapter):
                 return SendResult(success=False, error="Failed to create post")
             last_id = data["id"]
 
+        # A real reply went out for the in-flight inbound post (if any) — mark
+        # it so on_processing_complete shows ✅ instead of 🤐.
+        if last_id:
+            inflight = self._processing_post_by_chat.get(chat_id)
+            if inflight:
+                self._replied_posts.add(inflight)
+
         return SendResult(success=True, message_id=last_id)
 
     async def get_chat_info(self, chat_id: str) -> Dict[str, Any]:
@@ -435,6 +465,121 @@ class MattermostAdapter(BasePlatformAdapter):
             f"users/{self._bot_user_id}/typing",
             {"channel_id": chat_id},
         )
+
+    async def add_reaction(
+        self,
+        chat_id: str,
+        emoji: str,
+        message_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """React ``emoji`` onto a post in ``chat_id``.
+
+        Without ``message_id``, targets the chat's most recent inbound
+        message (typically the one the agent is responding to). Mirrors the
+        generic react tool contract (``send_message action='react'``).
+        """
+        emoji = (emoji or "").strip().lstrip(":").rstrip(":")
+        if not emoji:
+            return {"success": False, "error": "no emoji provided"}
+        target = message_id or self._last_inbound_by_chat.get(chat_id)
+        if not target:
+            return {
+                "success": False,
+                "error": "no message to react to — pass message_id (no "
+                "inbound message seen in this chat since the gateway started)",
+            }
+        # Remove any emoji we previously added to this same post so a second
+        # reaction replaces it rather than stacking.
+        prev = self._reacted_emoji_by_post.get(target)
+        if prev and prev != emoji:
+            await self._remove_reaction_request(target, prev)
+        data = await self._api_post(
+            "reactions",
+            {
+                "user_id": self._bot_user_id,
+                "post_id": target,
+                "emoji_name": emoji,
+            },
+        )
+        if not data or "emoji_name" not in data:
+            return {"success": False, "error": "reaction failed (check gateway log)"}
+        self._reacted_emoji_by_post[target] = emoji
+        return {"success": True, "message_id": target}
+
+    async def remove_reaction(
+        self, chat_id: str, message_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Retract the bot's reaction from a post (best-effort)."""
+        target = message_id or self._last_inbound_by_chat.get(chat_id)
+        if not target:
+            return {
+                "success": False,
+                "error": "no message to unreact — pass message_id",
+            }
+        emoji = self._reacted_emoji_by_post.get(target)
+        if not emoji:
+            return {"success": False, "error": "no recorded reaction to remove"}
+        await self._remove_reaction_request(target, emoji)
+        self._reacted_emoji_by_post.pop(target, None)
+        return {"success": True, "message_id": target}
+
+    async def _remove_reaction_request(self, post_id: str, emoji: str) -> None:
+        """DELETE /api/v4/users/{user_id}/posts/{post_id}/reactions/{emoji}."""
+        # Correct Mattermost v4 removal route (the short /reactions/{u}/{p}/{e}
+        # form is NOT an API route and 404s, leaving stale reactions behind).
+        path = f"users/{self._bot_user_id}/posts/{post_id}/reactions/{emoji}"
+        try:
+            async with self._session.delete(
+                f"{self._base_url}/api/v4/{path}",
+                headers=self._headers(),
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as resp:
+                if resp.status >= 400:
+                    body = await resp.text()
+                    logger.warning("MM reaction DELETE %s: %s", resp.status, body[:200])
+        except aiohttp.ClientError as exc:
+            logger.warning("MM reaction DELETE network error: %s", exc)
+
+    async def on_processing_start(self, event: MessageEvent) -> None:
+        """Record the in-flight inbound post for the reaction swap."""
+        chat_id = getattr(getattr(event, "source", None), "chat_id", None)
+        post_id = getattr(event, "message_id", None)
+        if chat_id and post_id:
+            self._processing_post_by_chat[chat_id] = post_id
+
+    async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
+        """Swap the 👀 reading reaction for a final reply/silence signal.
+
+        - SUCCESS + a real reply was posted   -> ✅ (replied)
+        - SUCCESS + no reply (model chose silence) -> 🤐
+        - FAILURE                              -> ❌
+        - CANCELLED                            -> leave unreacted
+        Best-effort only; never blocks message flow.
+        """
+        chat_id = getattr(getattr(event, "source", None), "chat_id", None)
+        post_id = getattr(event, "message_id", None)
+        if not chat_id or not post_id:
+            return
+        try:
+            read_emoji = self._reacted_emoji_by_post.get(post_id)
+            self._reacted_emoji_by_post.pop(post_id, None)
+            if read_emoji:
+                await self._remove_reaction_request(post_id, read_emoji)
+            if outcome == ProcessingOutcome.FAILURE:
+                await self._api_post(
+                    "reactions",
+                    {"user_id": self._bot_user_id, "post_id": post_id, "emoji_name": "x"},
+                )
+            elif outcome == ProcessingOutcome.SUCCESS:
+                final_emoji = "white_check_mark" if post_id in self._replied_posts else "zipper_mouth_face"
+                await self._api_post(
+                    "reactions",
+                    {"user_id": self._bot_user_id, "post_id": post_id, "emoji_name": final_emoji},
+                )
+            # CANCELLED: leave unreacted.
+            self._replied_posts.discard(post_id)
+        except Exception as exc:
+            logger.debug("Mattermost: processing reaction swap failed: %s", exc)
 
     async def edit_message(
         self, chat_id: str, message_id: str, content: str, *, finalize: bool = False
@@ -999,6 +1144,22 @@ class MattermostAdapter(BasePlatformAdapter):
             self.config.extra, channel_id, None,
         )
 
+        # Model-judging: tell the model it may deliberately stay silent when a
+        # channel message needs no reply (emitting the NO_REPLY marker, which
+        # the gateway recognises and suppresses). This lets the bot interact
+        # in channels without spamming a reply to everything.
+        if channel_type_raw != "D":
+            _judge_note = (
+                "You may choose to stay silent on a channel message that needs no "
+                "reply. If so, respond with exactly NO_REPLY and nothing else; the "
+                "gateway will suppress it and show the user a muted reaction."
+            )
+            _channel_prompt = (
+                (_channel_prompt + "\n\n" + _judge_note)
+                if _channel_prompt
+                else _judge_note
+            )
+
         msg_event = MessageEvent(
             text=message_text,
             message_type=msg_type,
@@ -1009,6 +1170,33 @@ class MattermostAdapter(BasePlatformAdapter):
             media_types=media_types if media_types else None,
             channel_prompt=_channel_prompt,
         )
+
+        # Track the most recent inbound post in this chat so reactions can
+        # target it without an explicit message_id.
+        self._last_inbound_by_chat[channel_id] = post_id
+
+        # Acknowledge with an emoji reaction so the user knows the bot has
+        # seen the message and is working on it (if configured).
+        if self._ack_emoji and (sender_id != self._bot_user_id):
+            try:
+                await self._api_post(
+                    "reactions",
+                    {
+                        "user_id": self._bot_user_id,
+                        "post_id": post_id,
+                        "emoji_name": self._ack_emoji,
+                    },
+                )
+                self._reacted_emoji_by_post[post_id] = self._ack_emoji
+            except Exception as exc:  # reaction is best-effort; never block the message
+                logger.debug("Mattermost: ack reaction failed: %s", exc)
+
+        # Prime the in-flight tracking BEFORE handle_message so that if this
+        # turn is interrupted/queued, on_processing_start still sees the right
+        # post. (on_processing_start normally sets this, but the base may call
+        # it asynchronously; set it here too for safety.)
+        self._processing_post_by_chat[channel_id] = post_id
+        self._replied_posts.discard(post_id)
 
         await self.handle_message(msg_event)
 
