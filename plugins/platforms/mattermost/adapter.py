@@ -150,6 +150,25 @@ class MattermostAdapter(BasePlatformAdapter):
             config.extra.get("ack_emoji", "")
             or os.getenv("MATTERMOST_ACK_EMOJI", "")
         ).strip()
+        # 3-state reaction lifecycle: 👀 reading/assessing -> 📝 working/writing
+        # -> ✅ completed, plus 🤐 (judged no reply needed) and ❌ (failure).
+        # Each is independently configurable (empty disables that stage).
+        self._working_emoji: str = (
+            config.extra.get("working_emoji", "")
+            or os.getenv("MATTERMOST_WORKING_EMOJI", "memo")
+        ).strip()
+        self._done_emoji: str = (
+            config.extra.get("done_emoji", "")
+            or os.getenv("MATTERMOST_DONE_EMOJI", "white_check_mark")
+        ).strip()
+        self._silent_emoji: str = (
+            config.extra.get("silent_emoji", "")
+            or os.getenv("MATTERMOST_SILENT_EMOJI", "zipper_mouth_face")
+        ).strip()
+        self._fail_emoji: str = (
+            config.extra.get("fail_emoji", "")
+            or os.getenv("MATTERMOST_FAIL_EMOJI", "x")
+        ).strip()
 
         self._last_post_status: Optional[int] = None
         self._last_post_error: str = ""
@@ -165,6 +184,9 @@ class MattermostAdapter(BasePlatformAdapter):
         # (🤐) and swap the 👀 reading reaction accordingly.
         self._processing_post_by_chat: Dict[str, str] = {}
         self._replied_posts: set = set()
+        # Posts whose reaction already advanced to the "working/writing" (📝)
+        # stage so send() doesn't re-issue the transition on every chunk.
+        self._writing_posts: set = set()
 
         # Dedup cache (prevent reprocessing)
         self._dedup = MessageDeduplicator()
@@ -435,9 +457,18 @@ class MattermostAdapter(BasePlatformAdapter):
             last_id = data["id"]
 
         # A real reply went out for the in-flight inbound post (if any) — mark
-        # it so on_processing_complete shows ✅ instead of 🤐.
+        # it as replied and advance the reaction from 👀 (reading) to 📝
+        # (working/writing). The completed ✅/🤐/❌ is set by
+        # on_processing_complete when the whole turn finishes.
         if last_id:
             inflight = self._processing_post_by_chat.get(chat_id)
+            if inflight and inflight not in self._writing_posts:
+                self._writing_posts.add(inflight)
+                if self._working_emoji:
+                    try:
+                        await self.add_reaction(chat_id, self._working_emoji, inflight)
+                    except Exception as exc:
+                        logger.debug("Mattermost: working-reaction failed: %s", exc)
             if inflight:
                 self._replied_posts.add(inflight)
 
@@ -550,7 +581,7 @@ class MattermostAdapter(BasePlatformAdapter):
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
         """Swap the 👀 reading reaction for a final reply/silence signal.
 
-        - SUCCESS + a real reply was posted   -> ✅ (replied)
+        - SUCCESS + a real reply was posted   -> ✅ (completed)
         - SUCCESS + no reply (model chose silence) -> 🤐
         - FAILURE                              -> ❌
         - CANCELLED                            -> leave unreacted
@@ -561,23 +592,35 @@ class MattermostAdapter(BasePlatformAdapter):
         if not chat_id or not post_id:
             return
         try:
+            # Remove whatever stage reaction is present (👀 or 📝).
             read_emoji = self._reacted_emoji_by_post.get(post_id)
             self._reacted_emoji_by_post.pop(post_id, None)
             if read_emoji:
                 await self._remove_reaction_request(post_id, read_emoji)
             if outcome == ProcessingOutcome.FAILURE:
-                await self._api_post(
-                    "reactions",
-                    {"user_id": self._bot_user_id, "post_id": post_id, "emoji_name": "x"},
-                )
+                if self._fail_emoji:
+                    await self._api_post(
+                        "reactions",
+                        {
+                            "user_id": self._bot_user_id,
+                            "post_id": post_id,
+                            "emoji_name": self._fail_emoji,
+                        },
+                    )
             elif outcome == ProcessingOutcome.SUCCESS:
-                final_emoji = "white_check_mark" if post_id in self._replied_posts else "zipper_mouth_face"
-                await self._api_post(
-                    "reactions",
-                    {"user_id": self._bot_user_id, "post_id": post_id, "emoji_name": final_emoji},
-                )
+                final_emoji = self._done_emoji if post_id in self._replied_posts else self._silent_emoji
+                if final_emoji:
+                    await self._api_post(
+                        "reactions",
+                        {
+                            "user_id": self._bot_user_id,
+                            "post_id": post_id,
+                            "emoji_name": final_emoji,
+                        },
+                    )
             # CANCELLED: leave unreacted.
             self._replied_posts.discard(post_id)
+            self._writing_posts.discard(post_id)
         except Exception as exc:
             logger.debug("Mattermost: processing reaction swap failed: %s", exc)
 
@@ -1197,6 +1240,7 @@ class MattermostAdapter(BasePlatformAdapter):
         # it asynchronously; set it here too for safety.)
         self._processing_post_by_chat[channel_id] = post_id
         self._replied_posts.discard(post_id)
+        self._writing_posts.discard(post_id)
 
         await self.handle_message(msg_event)
 
