@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -170,6 +171,36 @@ class MattermostAdapter(BasePlatformAdapter):
             config.extra.get("fail_emoji", "")
             or os.getenv("MATTERMOST_FAIL_EMOJI", "x")
         ).strip()
+        # How long (ms) the 👀 ack lingers before advancing to the working
+        # emoji, so the user can actually see the "seen" reaction. 0 disables
+        # the delay. Env: MATTERMOST_ACK_LINGER_MS.
+        self._ack_linger_ms: int = 1200
+        try:
+            self._ack_linger_ms = max(
+                0,
+                int(
+                    config.extra.get("ack_linger_ms", "")
+                    or os.getenv("MATTERMOST_ACK_LINGER_MS", "1200")
+                ),
+            )
+        except (TypeError, ValueError):
+            self._ack_linger_ms = 1200
+        # Optional per-task working-emoji hint. A leading directive of the form
+        # "[working:<emoji>]" in an outbound message is stripped before posting
+        # and used (if allowlisted) as that turn's working reaction, so the
+        # model can signal task type (search -> magnifier, etc.). Config:
+        # working_emoji_allowlist (comma list) / env MATTERMOST_WORKING_ALLOWLIST.
+        self._tgtask_allowlist: set = {
+            e.strip().lstrip(":").rstrip(":").lower()
+            for e in str(
+                config.extra.get("working_emoji_allowlist", "")
+                or os.getenv("MATTERMOST_WORKING_ALLOWLIST", ""),
+            ).split(",")
+            if e.strip()
+        }
+        # Always allow the default working emoji so the lifecycle never breaks.
+        if self._working_emoji:
+            self._tgtask_allowlist.add(self._working_emoji.lower())
 
         self._last_post_status: Optional[int] = None
         self._last_post_error: str = ""
@@ -179,15 +210,27 @@ class MattermostAdapter(BasePlatformAdapter):
         # Remember the emoji we last reacted per post so removal can retract it.
         self._reacted_emoji_by_post: Dict[str, str] = {}
 
-        # Model-judging reaction lifecycle: map current in-flight inbound post
-        # per chat, and the set of posts that actually got a real reply, so
-        # on_processing_complete can tell "replied" (✅) from "chose silence"
-        # (🤐) and swap the 👀 reading reaction accordingly.
-        self._processing_post_by_chat: Dict[str, str] = {}
+        # Model-judging reaction lifecycle: per-chat FIFO of in-flight inbound
+        # post ids (oldest first), plus the sets of posts that actually got a
+        # real reply / advanced to the "working/writing" stage. The FIFO
+        # (instead of a single per-chat slot) matters because two messages can
+        # arrive while a turn is mid-flight: the reaction for EACH post must
+        # advance in arrival order, not clobber the other's reaction.
+        self._inflight_by_chat: Dict[str, List[str]] = {}
         self._replied_posts: set = set()
         # Posts whose reaction already advanced to the "working/writing" (📝)
         # stage so send() doesn't re-issue the transition on every chunk.
         self._writing_posts: set = set()
+        # Per-post timestamp when the 👀 ack was placed (monotonic), so a
+        # lingering working reaction can wait until the ack has been visible
+        # for _ack_linger_ms before being displaced.
+        self._ack_time_by_post: Dict[str, float] = {}
+        # Posts whose reaction is the FINAL one (✅/🤐/❌) — once final, a
+        # pending linger task must not displace it.
+        self._completed_posts: set = set()
+        # Pending lingering working-reaction background tasks per chat/post, so
+        # on_processing_complete can cancel them and/or they self-guard.
+        self._working_tasks: Dict[str, Dict[str, Any]] = {}
 
         # Dedup cache (prevent reprocessing)
         self._dedup = MessageDeduplicator()
@@ -438,6 +481,11 @@ class MattermostAdapter(BasePlatformAdapter):
         if not content:
             return SendResult(success=True)
 
+        # Optional per-task working-emoji directive: a leading "[working:<emoji>]"
+        # is stripped from the visible text and used as this turn's working
+        # reaction (task type), validated against the allowlist.
+        content, working_override = self._strip_working_directive(content)
+
         # Final-answer mention: when this post is marked as the turn's final
         # answer (metadata["notify"]) and a notify_final username is configured,
         # prefix @<user> and skip disable_mentions so it pings (one buzz per
@@ -446,7 +494,8 @@ class MattermostAdapter(BasePlatformAdapter):
             notify_username = _resolve_mm_notify_final()
             if notify_username:
                 return await self.send_with_mention(
-                    chat_id, content, notify_username, reply_to=reply_to, metadata=metadata
+                    chat_id, content, notify_username, reply_to=reply_to, metadata=metadata,
+                    _working_override=working_override,
                 )
 
         formatted = self.format_message(content)
@@ -468,23 +517,109 @@ class MattermostAdapter(BasePlatformAdapter):
                 return SendResult(success=False, error="Failed to create post")
             last_id = data["id"]
 
-        # A real reply went out for the in-flight inbound post (if any) — mark
-        # it as replied and advance the reaction from 👀 (reading) to 📝
+        # A real reply went out — advance the reaction for the OLDEST in-flight
+        # inbound post that hasn't already advanced, from 👀 (reading) to 📝
         # (working/writing). The completed ✅/🤐/❌ is set by
-        # on_processing_complete when the whole turn finishes.
+        # on_processing_complete when the whole turn finishes. Using a per-chat
+        # FIFO (not a single slot) means two messages arriving mid-turn each
+        # advance their own reaction in arrival order instead of clobbering
+        # each other's.
         if last_id:
-            inflight = self._processing_post_by_chat.get(chat_id)
-            if inflight and inflight not in self._writing_posts:
-                self._writing_posts.add(inflight)
-                if self._working_emoji:
-                    try:
-                        await self.add_reaction(chat_id, self._working_emoji, inflight)
-                    except Exception as exc:
-                        logger.debug("Mattermost: working-reaction failed: %s", exc)
-            if inflight:
-                self._replied_posts.add(inflight)
+            await self._advance_working_reaction(chat_id, working_override)
 
         return SendResult(success=True, message_id=last_id)
+
+    @staticmethod
+    def _strip_working_directive(content: str):
+        """Extract an optional leading ``[working:<emoji>]`` directive.
+
+        Returns ``(clean_content, emoji_or_None)``. If the directive is present
+        it is removed from the visible message text. A bare ``[working:]`` with
+        no emoji yields ``(content, None)`` (unmodified).
+        """
+        if not content or not content.startswith("[working:"):
+            return content, None
+        m = re.match(r"^\[working:\s*([A-Za-z0-9_+:.-]*?)\s*]\s*", content)
+        if not m:
+            return content, None
+        raw = m.group(1).strip()
+        clean = content[m.end():]
+        return clean, (raw or None)
+
+    async def _advance_working_reaction(self, chat_id: str, working_override: Optional[str] = None) -> None:
+        """Advance the oldest un-advanced in-flight post in ``chat_id`` from
+        👀 (reading) to the working emoji and mark it replied.
+
+        ``working_override`` (already allowlist-validated) selects a task-type
+        emoji instead of the default working emoji.
+
+        The swap is scheduled on the event loop with a linger delay so the 👀
+        ack stays visible for ``_ack_linger_ms`` (unless a final reaction
+        already landed — the task then no-ops). Best-effort: never raises, so a
+        reaction hiccup can't fail a send.
+        """
+        emoji = self._resolve_working_emoji(working_override)
+        inflight_list = self._inflight_by_chat.get(chat_id) or []
+        for post_id in inflight_list:  # oldest first
+            if post_id in self._writing_posts:
+                continue
+            self._writing_posts.add(post_id)
+            self._replied_posts.add(post_id)
+            if emoji:
+                await self._schedule_working_reaction(chat_id, post_id, emoji)
+            break
+
+    def _resolve_working_emoji(self, override: Optional[str]) -> str:
+        """Return the working emoji for this turn, honoring an allowlisted
+        per-task override; falls back to the configured default working emoji.
+        """
+        if override:
+            norm = override.strip().lstrip(":").rstrip(":").lower()
+            if self._tgtask_allowlist and norm in self._tgtask_allowlist:
+                return norm
+        return self._working_emoji
+
+    async def _schedule_working_reaction(self, chat_id: str, post_id: str, emoji: Optional[str] = None) -> None:
+        """Replace the 👀 ack with the working emoji after a linger delay.
+
+        Runs as a background task so the actual reply send is never blocked by
+        the reaction timing. If the turn has already completed when the delay
+        elapses, the lingering swap is skipped so it can't overwrite ✅/🤐/❌.
+        """
+        if not emoji:
+            return
+        delay_ms = self._ack_linger_ms
+        ack_t = self._ack_time_by_post.get(post_id)
+        if ack_t is not None:
+            elapsed = (time.monotonic() - ack_t) * 1000.0
+            delay_ms = max(0, int(delay_ms - elapsed))
+        if delay_ms <= 0:
+            await self._apply_working_reaction(chat_id, post_id, emoji)
+            return
+
+        async def _delayed() -> None:
+            try:
+                await asyncio.sleep(delay_ms / 1000.0)
+            except asyncio.CancelledError:
+                return
+            await self._apply_working_reaction(chat_id, post_id, emoji)
+
+        task = asyncio.create_task(_delayed())
+        self._working_tasks.setdefault(chat_id, {})[post_id] = task
+        try:
+            task.add_done_callback(lambda t: self._working_tasks.get(chat_id, {}).pop(post_id, None))
+        except (TypeError, AttributeError):
+            pass
+
+    async def _apply_working_reaction(self, chat_id: str, post_id: str, emoji: Optional[str] = None) -> None:
+        """Best-effort apply of the working emoji, guarded against overwriting
+        a final reaction that landed during the linger delay."""
+        if post_id in self._completed_posts:
+            return
+        try:
+            await self.add_reaction(chat_id, emoji or self._working_emoji, post_id)
+        except Exception as exc:
+            logger.debug("Mattermost: working-reaction failed: %s", exc)
 
     async def send_with_mention(
         self,
@@ -493,6 +628,7 @@ class MattermostAdapter(BasePlatformAdapter):
         username: str,
         reply_to: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        _working_override: Optional[str] = None,
     ) -> SendResult:
         """Send a message prefixed with ``@<username>  `` so it pings them.
 
@@ -525,16 +661,7 @@ class MattermostAdapter(BasePlatformAdapter):
             last_id = data["id"]
         # Mirror send()'s reply/reaction bookkeeping.
         if last_id:
-            inflight = self._processing_post_by_chat.get(chat_id)
-            if inflight and inflight not in self._writing_posts:
-                self._writing_posts.add(inflight)
-                if self._working_emoji:
-                    try:
-                        await self.add_reaction(chat_id, self._working_emoji, inflight)
-                    except Exception as exc:
-                        logger.debug("Mattermost: working-reaction failed: %s", exc)
-            if inflight:
-                self._replied_posts.add(inflight)
+            await self._advance_working_reaction(chat_id, _working_override)
         return SendResult(success=True, message_id=last_id)
 
     async def get_chat_info(self, chat_id: str) -> Dict[str, Any]:
@@ -639,10 +766,12 @@ class MattermostAdapter(BasePlatformAdapter):
         chat_id = getattr(getattr(event, "source", None), "chat_id", None)
         post_id = getattr(event, "message_id", None)
         if chat_id and post_id:
-            self._processing_post_by_chat[chat_id] = post_id
+            inflight = self._inflight_by_chat.setdefault(chat_id, [])
+            if post_id not in inflight:
+                inflight.append(post_id)
 
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
-        """Swap the 👀 reading reaction for a final reply/silence signal.
+        """Swap the 👀/📝 reading/working reaction for a final reply/silence signal.
 
         - SUCCESS + a real reply was posted   -> ✅ (completed)
         - SUCCESS + no reply (model chose silence) -> 🤐
@@ -660,6 +789,20 @@ class MattermostAdapter(BasePlatformAdapter):
             self._reacted_emoji_by_post.pop(post_id, None)
             if read_emoji:
                 await self._remove_reaction_request(post_id, read_emoji)
+            # Cancel any pending lingering working reaction so it can't displace
+            # the final one after we race-past it.
+            task = self._working_tasks.get(chat_id, {}).pop(post_id, None)
+            if task is not None:
+                try:
+                    task.cancel()
+                except Exception:
+                    pass
+            # Drop this post from the in-flight FIFO (it's no longer pending).
+            inflight = self._inflight_by_chat.get(chat_id)
+            if inflight and post_id in inflight:
+                inflight.remove(post_id)
+                if not inflight:
+                    self._inflight_by_chat.pop(chat_id, None)
             if outcome == ProcessingOutcome.FAILURE:
                 if self._fail_emoji:
                     await self._api_post(
@@ -684,6 +827,8 @@ class MattermostAdapter(BasePlatformAdapter):
             # CANCELLED: leave unreacted.
             self._replied_posts.discard(post_id)
             self._writing_posts.discard(post_id)
+            self._ack_time_by_post.pop(post_id, None)
+            self._completed_posts.add(post_id)
         except Exception as exc:
             logger.debug("Mattermost: processing reaction swap failed: %s", exc)
 
@@ -1294,6 +1439,7 @@ class MattermostAdapter(BasePlatformAdapter):
                     },
                 )
                 self._reacted_emoji_by_post[post_id] = self._ack_emoji
+                self._ack_time_by_post[post_id] = time.monotonic()
             except Exception as exc:  # reaction is best-effort; never block the message
                 logger.debug("Mattermost: ack reaction failed: %s", exc)
 
@@ -1301,12 +1447,14 @@ class MattermostAdapter(BasePlatformAdapter):
         # turn is interrupted/queued, on_processing_start still sees the right
         # post. (on_processing_start normally sets this, but the base may call
         # it asynchronously; set it here too for safety.)
-        self._processing_post_by_chat[channel_id] = post_id
+        inflight = self._inflight_by_chat.setdefault(channel_id, [])
+        if post_id not in inflight:
+            inflight.append(post_id)
         self._replied_posts.discard(post_id)
         self._writing_posts.discard(post_id)
+        self._completed_posts.discard(post_id)
 
         await self.handle_message(msg_event)
-
 
 
 
