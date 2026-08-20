@@ -1239,6 +1239,13 @@ class MattermostAdapter(BasePlatformAdapter):
         if post.get("type"):
             return
 
+        # Ignore webhook-originated posts (e.g. the GrokDigest automated digest
+        # feed). These are bot-generated output, not user messages — do NOT
+        # react to them or treat them as a run trigger (they carry
+        # props.from_webhook).
+        if (post.get("props") or {}).get("from_webhook"):
+            return
+
         post_id = post.get("id", "")
 
         # Dedup.
@@ -1423,12 +1430,19 @@ class MattermostAdapter(BasePlatformAdapter):
         )
 
         # Track the most recent inbound post in this chat so reactions can
-        # target it without an explicit message_id.
-        self._last_inbound_by_chat[channel_id] = post_id
+        # target it without an explicit message_id. Skip webhook-originated
+        # posts (e.g. automated digest feeds) so no reaction targeting ever
+        # lands on them — the bot should not react to webhook posts at all.
+        _from_webhook = bool((post.get("props") or {}).get("from_webhook"))
+        if not _from_webhook:
+            self._last_inbound_by_chat[channel_id] = post_id
 
         # Acknowledge with an emoji reaction so the user knows the bot has
         # seen the message and is working on it (if configured).
-        if self._ack_emoji and (sender_id != self._bot_user_id):
+        # Skip acking posts that originated from a webhook (e.g. automated
+        # digest feeds like GrokDigest) — they carry props.from_webhook and are
+        # not human messages needing a "seen / working on it" reaction.
+        if self._ack_emoji and (sender_id != self._bot_user_id) and not _from_webhook:
             try:
                 await self._api_post(
                     "reactions",
