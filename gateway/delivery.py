@@ -20,6 +20,48 @@ from hermes_cli.config import get_hermes_home
 
 logger = logging.getLogger(__name__)
 
+# --- Mattermost final-answer mention ---------------------------------------
+# The final answer post can be made to ping the user (when push is set to
+# mentions-only) by prefixing "@<user>" and *not* stamping disable_mentions.
+# The username lives at ``platforms.mattermost.notify_final`` in config.yaml.
+# Historically there was a config→env bridge that was supposed to surface this
+# as MATTERMOST_NOTIFY_FINAL, but the gateway's live startup path returns the
+# raw YAML dict and never runs the bridge, so that env var silently no-op'd.
+# Reading config.yaml directly removes the dead-bridge dependency.
+
+def _resolve_mm_notify_final() -> Optional[str]:
+    """Resolve the Mattermost username to mention on the final answer.
+
+    Reads ``platforms.mattermost.notify_final`` straight from the live
+    gateway config.yaml. The MATTERMOST_NOTIFY_FINAL env var is kept only as
+    an explicit override. Returns None (no mention) when unset.
+    """
+    env_val = os.environ.get("MATTERMOST_NOTIFY_FINAL", "").strip()
+    if env_val:
+        return env_val
+    try:
+        cfg_path = Path(get_hermes_home()) / "config.yaml"
+        if not cfg_path.exists():
+            return None
+        raw = _load_raw_config_yaml(cfg_path)
+        val = raw.get("platforms", {}).get("mattermost", {}).get("notify_final")
+        return str(val).strip() if val else None
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug("resolve_mm_notify_final failed: %s", exc)
+        return None
+
+
+def _load_raw_config_yaml(cfg_path: Path) -> dict:
+    """Parse config.yaml defensively, returning {} on any error."""
+    try:
+        import yaml
+    except Exception:
+        return {}
+    try:
+        return yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    except Exception:
+        return {}
+
 # Cap before gateway-level truncation of cron output for non-chunking platform
 # delivery.  Telegram's hard API limit is 4096; the headroom covers the "full
 # output saved to …" footer appended on truncation.  Adapters that split long

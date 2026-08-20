@@ -2501,6 +2501,7 @@ from gateway.session import (
 )
 from gateway.delivery import (
     DeliveryRouter,
+    _resolve_mm_notify_final,
     looks_like_telegram_private_chat_id,
     resolve_delivery_transport,
 )
@@ -3333,6 +3334,16 @@ def _is_control_interrupt_message(message: Optional[str]) -> bool:
         return False
     normalized = " ".join(str(message).strip().split()).lower()
     return normalized in _CONTROL_INTERRUPT_MESSAGES
+
+
+def _mm_notify_final_configured(adapter) -> bool:
+    """Return True when this adapter is Mattermost and notify_final is set."""
+    name = getattr(getattr(adapter, "config", None), "platform", None)
+    try:
+        from gateway.config import Platform
+    except Exception:
+        return False
+    return name == Platform.MATTERMOST and bool(_resolve_mm_notify_final())
 
 
 def _strip_response_attachments_for_direct_send(response: str, adapter) -> str:
@@ -22007,10 +22018,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if not text_already_delivered:
             text_content = _strip_response_attachments_for_direct_send(response, adapter)
             if text_content:
+                # Mattermost: when notify_final is configured, mark this queued
+                # first-response so the adapter pings the user with @<name> (in
+                # case a follow-up was sent mid-run). No-op when not configured.
+                _q_meta = metadata
+                if _mm_notify_final_configured(adapter):
+                    _q_meta = dict(metadata) if isinstance(metadata, dict) else {}
+                    _q_meta["notify"] = True
                 await adapter.send(
                     source.chat_id,
                     text_content,
-                    metadata=metadata,
+                    metadata=_q_meta,
                 )
 
         # Failed turns still deliver their (normalized failure) text above,

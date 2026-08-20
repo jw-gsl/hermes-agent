@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import aiohttp
 
 from gateway.config import Platform, PlatformConfig
+from gateway.delivery import _resolve_mm_notify_final
 from gateway.platforms.helpers import MessageDeduplicator
 from gateway.platforms.base import (
     BasePlatformAdapter,
@@ -437,6 +438,17 @@ class MattermostAdapter(BasePlatformAdapter):
         if not content:
             return SendResult(success=True)
 
+        # Final-answer mention: when this post is marked as the turn's final
+        # answer (metadata["notify"]) and a notify_final username is configured,
+        # prefix @<user> and skip disable_mentions so it pings (one buzz per
+        # task under a mentions-only push profile).
+        if isinstance(metadata, dict) and metadata.get("notify"):
+            notify_username = _resolve_mm_notify_final()
+            if notify_username:
+                return await self.send_with_mention(
+                    chat_id, content, notify_username, reply_to=reply_to, metadata=metadata
+                )
+
         formatted = self.format_message(content)
         chunks = self.truncate_message(formatted, MAX_POST_LENGTH)
 
@@ -472,6 +484,57 @@ class MattermostAdapter(BasePlatformAdapter):
             if inflight:
                 self._replied_posts.add(inflight)
 
+        return SendResult(success=True, message_id=last_id)
+
+    async def send_with_mention(
+        self,
+        chat_id: str,
+        content: str,
+        username: str,
+        reply_to: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> SendResult:
+        """Send a message prefixed with ``@<username>  `` so it pings them.
+
+        Unlike plain send(), this does NOT stamp ``disable_mentions``, so the
+        post triggers a real mention notification for the named user. Used for
+        the final answer so a mentions-only push profile buzzes exactly once
+        when a task completes.
+        """
+        if not content:
+            return SendResult(success=True)
+        # Prepend the mention to the first chunk.
+        mention = f"@{username}  "
+        formatted = self.format_message(content)
+        chunks = self.truncate_message(formatted, MAX_POST_LENGTH)
+        if chunks:
+            chunks[0] = mention + chunks[0]
+        last_id = None
+        for chunk in chunks:
+            payload: Dict[str, Any] = {
+                "channel_id": chat_id,
+                "message": chunk,
+            }
+            # NOTE: no _with_mentions_disabled here — the mention is intentional.
+            resolved_root = await self._thread_root_for_send(reply_to, metadata)
+            if resolved_root:
+                payload["root_id"] = resolved_root
+            data = await self._post_preserving_thread(chat_id, payload, metadata)
+            if not data or "id" not in data:
+                return SendResult(success=False, error="Failed to create post")
+            last_id = data["id"]
+        # Mirror send()'s reply/reaction bookkeeping.
+        if last_id:
+            inflight = self._processing_post_by_chat.get(chat_id)
+            if inflight and inflight not in self._writing_posts:
+                self._writing_posts.add(inflight)
+                if self._working_emoji:
+                    try:
+                        await self.add_reaction(chat_id, self._working_emoji, inflight)
+                    except Exception as exc:
+                        logger.debug("Mattermost: working-reaction failed: %s", exc)
+            if inflight:
+                self._replied_posts.add(inflight)
         return SendResult(success=True, message_id=last_id)
 
     async def get_chat_info(self, chat_id: str) -> Dict[str, Any]:
