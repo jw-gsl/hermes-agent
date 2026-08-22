@@ -1218,6 +1218,16 @@ class MattermostAdapter(BasePlatformAdapter):
     async def _handle_ws_event(self, event: Dict[str, Any]) -> None:
         """Process a single WebSocket event."""
         event_type = event.get("event")
+
+        # --- Reaction events (added/removed) -------------------------------
+        # Mattermost emits these natively on the websocket for every reaction.
+        # We forward them through the shared reaction-handler hook surface so
+        # plugin logic (e.g. tickable checklists) can react to human ticks.
+        # This consumes Mattermost's stable public WS event — survives updates.
+        if event_type in ("reaction_added", "reaction_removed"):
+            await self._handle_ws_reaction_event(event)
+            return
+
         if event_type != "posted":
             return
 
@@ -1470,6 +1480,62 @@ class MattermostAdapter(BasePlatformAdapter):
 
         await self.handle_message(msg_event)
 
+    async def _handle_ws_reaction_event(self, event: Dict[str, Any]) -> None:
+        """Normalise + forward a Mattermost WebSocket reaction event.
+
+        Mattermost emits ``reaction_added`` / ``reaction_removed`` over the
+        websocket for every reaction change. We strip self-reactions (the bot's
+        own lifecycle emoji, e.g. :eyes:/:white_check_mark:) and forward human
+        reactions through the shared ``set_reaction_handler`` hook surface so
+        plugin logic (tickable checklists, etc.) can observe them.
+
+        Event ``data`` carries a JSON ``reaction`` string shaped like:
+          {"user_id": "...", "post_id": "...", "emoji_name": "...",
+           "channel_id": "...", "create_at": ...}
+        """
+        data = event.get("data", {})
+        try:
+            reaction = json.loads(data.get("reaction") or "{}")
+        except (json.JSONDecodeError, TypeError):
+            return
+
+        user_id = reaction.get("user_id", "")
+        post_id = reaction.get("post_id", "")
+        emoji_name = reaction.get("emoji_name", "")
+        channel_id = reaction.get("channel_id", "")
+
+        if not post_id or not user_id or not emoji_name:
+            return
+
+        # Drop self-reactions (the bot's own lifecycle markers on messages).
+        if self._bot_user_id and user_id == self._bot_user_id:
+            return
+
+        action = "removed" if event.get("event") == "reaction_removed" else "added"
+
+        reaction_handler = getattr(self, "_reaction_handler", None)
+        if reaction_handler is not None:
+            try:
+                await reaction_handler(
+                    {
+                        "platform": "mattermost",
+                        "event_name": f"reaction:{action}",
+                        "reaction": emoji_name,
+                        "user_id": user_id,
+                        "item_user_id": None,
+                        "item_type": "message",
+                        "channel_id": channel_id,
+                        "message_ts": post_id,
+                        "team_id": None,
+                        "event_ts": str(reaction.get("create_at", "")),
+                        "post_id": post_id,
+                        "raw_event": event,
+                    }
+                )
+            except Exception:  # hook contract is non-blocking
+                logger.debug(
+                    "[Mattermost] reaction hook forwarding failed", exc_info=True
+                )
 
 
 # ---------------------------------------------------------------------------
