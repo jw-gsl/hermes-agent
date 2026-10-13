@@ -47,11 +47,24 @@ logger = logging.getLogger(__name__)
 # (:data:`gateway.lifecycle_ledger._LOW_MEM_AVAILABLE_KIB` /
 # ``_LOW_MEM_AVAILABLE_FRACTION``): if a memory level would make a
 # subsequent unclean death "suspected OOM", the user should already have
-# been warned at that level while the process was still alive.
+# been warned at that level while the process was still alive.  The fraction
+# rules additionally require low *absolute* headroom (see the caps below), so
+# on very large hosts this classifier is deliberately less trigger-happy than
+# the ledger's percentage-only OOM suspicion.
 _CRITICAL_AVAILABLE_KIB = 64 * 1024  # < 64 MiB available
 _CRITICAL_AVAILABLE_FRACTION = 0.05  # < 5% of MemTotal
 _ELEVATED_AVAILABLE_KIB = 128 * 1024  # < 128 MiB available
 _ELEVATED_AVAILABLE_FRACTION = 0.15  # < 15% of MemTotal
+
+# Percentage-only thresholds become misleading on large unified-memory hosts:
+# 5% of a 128 GiB DGX Spark is still more than 6 GiB, enough headroom for the
+# gateway and its bounded worker pool.  Cap the absolute amount for which a
+# low fraction is actionable.  These caps match the Kanban dispatcher's
+# conservative 512 MiB/worker estimate and eight-worker derived ceiling: below
+# one worker of headroom is critical; below a full worker pool is elevated.
+# The small absolute emergency floors above remain unconditional.
+_CRITICAL_FRACTION_MAX_AVAILABLE_KIB = 512 * 1024  # 1 worker
+_ELEVATED_FRACTION_MAX_AVAILABLE_KIB = 4096 * 1024  # 8 workers
 
 # A heartbeat older than this no longer describes the present.  The writer
 # cadence is 30s (DEFAULT_HEARTBEAT_INTERVAL_S); 150s of slack tolerates a
@@ -102,11 +115,15 @@ def classify_pressure(
     ):
         fraction = available_kib / total_kib
     if available_kib < _CRITICAL_AVAILABLE_KIB or (
-        fraction is not None and fraction < _CRITICAL_AVAILABLE_FRACTION
+        fraction is not None
+        and fraction < _CRITICAL_AVAILABLE_FRACTION
+        and available_kib < _CRITICAL_FRACTION_MAX_AVAILABLE_KIB
     ):
         return "critical"
     if available_kib < _ELEVATED_AVAILABLE_KIB or (
-        fraction is not None and fraction < _ELEVATED_AVAILABLE_FRACTION
+        fraction is not None
+        and fraction < _ELEVATED_AVAILABLE_FRACTION
+        and available_kib < _ELEVATED_FRACTION_MAX_AVAILABLE_KIB
     ):
         return "elevated"
     return "ok"
