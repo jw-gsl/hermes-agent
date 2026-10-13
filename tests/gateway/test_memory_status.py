@@ -11,6 +11,7 @@ from gateway.shutdown_watchdog import get_loop_heartbeat_path
 from gateway.lifecycle_ledger import get_lifecycle_sentinel_path
 
 _NOW = datetime(2026, 8, 13, 12, 0, 0, tzinfo=UTC)
+GIB = 1024 * 1024  # KiB per GiB
 
 
 def _write_heartbeat(
@@ -49,6 +50,17 @@ class TestClassifyPressure:
     def test_low_fraction_is_critical(self) -> None:
         # 300 MiB available of 8 GiB ≈ 3.7% < 5%.
         assert classify_pressure(300 * 1024, 8 * 1024 * 1024) == "critical"
+
+    def test_large_host_low_fraction_with_real_headroom_is_ok(self) -> None:
+        # A large unified-memory model host can sit below 5% while retaining several GiB for a bounded
+        # worker pool. Percentage alone must not falsely stop dispatch.
+        assert classify_pressure(5 * GIB, 120 * GIB) == "ok"
+
+    def test_large_host_low_fraction_with_limited_headroom_is_elevated(self) -> None:
+        assert classify_pressure(2 * GIB, 120 * GIB) == "elevated"
+
+    def test_large_host_low_fraction_with_less_than_one_worker_is_critical(self) -> None:
+        assert classify_pressure(400 * 1024, 120 * GIB) == "critical"
 
     def test_elevated_band(self) -> None:
         # 100 MiB available of 1 GiB ≈ 9.8% — above critical, below elevated

@@ -20,6 +20,7 @@ from urllib.parse import unquote as _unquote
 from typing import Any, Dict, List, Optional, Tuple
 
 from gateway.config import Platform, PlatformConfig
+from gateway.delivery import _resolve_mm_notify_final
 from gateway.platforms.helpers import MessageDeduplicator
 from gateway.platforms.helpers import cancel_task
 from gateway.platforms.base import gateway_trust_env, BasePlatformAdapter, SendResult
@@ -123,6 +124,12 @@ class MattermostAdapter(BasePlatformAdapter):
         self._last_post_status: Optional[int] = None  # POST-only, read by the broken-thread-root fallback
         self._last_post_error: str = ""
         self._dedup = MessageDeduplicator()
+        # Reaction acked onto each inbound post as "seen" feedback (e.g. "eyes"); empty disables.
+        self._ack_emoji: str = (
+            config.extra.get("ack_emoji", "") or _get_scoped_secret("MATTERMOST_ACK_EMOJI", "") or "").strip()
+        # Last inbound post per chat (default reaction target) and the emoji we last put on each post.
+        self._last_inbound_by_chat: dict[str, str] = {}
+        self._reacted_emoji_by_post: dict[str, str] = {}
 
     def _is_configured_bot_user(self, user_id: str) -> bool:
         """Whether an inbound Mattermost sender is an explicitly configured peer bot.
@@ -203,12 +210,12 @@ class MattermostAdapter(BasePlatformAdapter):
         return await self._api_post("posts", flat_payload)
 
     async def _post_message(self, chat_id: str, message: str, reply_to: Optional[str], metadata: _Metadata,
-                            file_ids: Optional[list[str]] = None) -> dict[str, Any]:
-        """Build a mentions-disabled post payload (+ optional root_id) and post it."""
+                            file_ids: Optional[list[str]] = None, *, mentions: bool = False) -> dict[str, Any]:
+        """Build a post payload (+ optional root_id) and post it; mentions stay disabled unless ``mentions``."""
         base: dict[str, Any] = {"channel_id": chat_id, "message": message}
         if file_ids is not None:
             base["file_ids"] = file_ids
-        payload = _with_mentions_disabled(base)
+        payload = base if mentions else _with_mentions_disabled(base)
         if self._reply_mode == "thread":
             # root_id from reply_to, else metadata["thread_id"]/["root_id"], resolved to the true thread root.
             candidate = reply_to or (
@@ -285,9 +292,15 @@ class MattermostAdapter(BasePlatformAdapter):
         """Send a message (or multiple chunks) to a channel; reply_to / metadata["thread_id"] is the root post."""
         if not content:
             return SendResult(success=True)
+        # Final answer (metadata["notify"]) with platforms.mattermost.notify_final set: @-mention the user so a
+        # mentions-only push profile buzzes once per finished task.
+        mention = _resolve_mm_notify_final() if isinstance(metadata, dict) and metadata.get("notify") else None
         result = SendResult(success=True)
-        for chunk in self.truncate_message(self.format_message(content), MAX_POST_LENGTH):
-            result = _post_result(await self._post_message(chat_id, chunk, reply_to, metadata), "Failed to create post")
+        for i, chunk in enumerate(self.truncate_message(self.format_message(content), MAX_POST_LENGTH)):
+            if mention and i == 0:
+                chunk = f"@{mention}  {chunk}"
+            data = await self._post_message(chat_id, chunk, reply_to, metadata, mentions=bool(mention))
+            result = _post_result(data, "Failed to create post")
             if not result.success:
                 break
         return result
@@ -302,7 +315,45 @@ class MattermostAdapter(BasePlatformAdapter):
     # --- Optional overrides ---
 
     async def send_typing(self, chat_id: str, metadata: _Metadata = None) -> None:
-        await self._api_post(f"users/{self._bot_user_id}/typing", {"channel_id": chat_id})
+        # parent_id makes the indicator show in the thread panel, not only the channel.
+        payload: dict[str, Any] = {"channel_id": chat_id}
+        root = isinstance(metadata, dict) and (metadata.get("thread_id") or metadata.get("root_id"))
+        if root:
+            payload["parent_id"] = str(root)
+        await self._api_post(f"users/{self._bot_user_id}/typing", payload)
+
+    async def add_reaction(self, chat_id: str, emoji: str, message_id: Optional[str] = None) -> dict[str, Any]:
+        """React ``emoji`` onto ``message_id`` (default: the chat's latest inbound post), replacing our previous one."""
+        emoji = (emoji or "").strip().strip(":")
+        if not emoji:
+            return {"success": False, "error": "no emoji provided"}
+        target = message_id or self._last_inbound_by_chat.get(chat_id)
+        if not target:
+            return {"success": False, "error": "no message to react to — pass message_id (no inbound message "
+                                               "seen in this chat since the gateway started)"}
+        prev = self._reacted_emoji_by_post.get(target)
+        if prev and prev != emoji:
+            await self._remove_reaction_request(target, prev)
+        data = await self._api_post("reactions", {"user_id": self._bot_user_id, "post_id": target, "emoji_name": emoji})
+        if not data or "emoji_name" not in data:
+            return {"success": False, "error": "reaction failed (check gateway log)"}
+        self._reacted_emoji_by_post[target] = emoji
+        return {"success": True, "message_id": target}
+
+    async def remove_reaction(self, chat_id: str, message_id: Optional[str] = None) -> dict[str, Any]:
+        """Retract the bot's reaction from a post (best-effort)."""
+        target = message_id or self._last_inbound_by_chat.get(chat_id)
+        if not target:
+            return {"success": False, "error": "no message to unreact — pass message_id"}
+        emoji = self._reacted_emoji_by_post.pop(target, None)
+        if not emoji:
+            return {"success": False, "error": "no recorded reaction to remove"}
+        await self._remove_reaction_request(target, emoji)
+        return {"success": True, "message_id": target}
+
+    async def _remove_reaction_request(self, post_id: str, emoji: str) -> None:
+        # The v4 route is users/{user}/posts/{post}/reactions/{emoji}; the short /reactions/... form 404s.
+        await self._api("DELETE", f"users/{self._bot_user_id}/posts/{post_id}/reactions/{emoji}")
 
     async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False) -> SendResult:
         payload = _with_mentions_disabled({"message": self.format_message(content)})
@@ -583,6 +634,9 @@ class MattermostAdapter(BasePlatformAdapter):
         return media_urls, media_types
 
     async def _handle_ws_event(self, event: dict[str, Any]) -> None:
+        if event.get("event") in ("reaction_added", "reaction_removed"):
+            await self._handle_ws_reaction_event(event)
+            return
         if event.get("event") != "posted":
             return
         data = event.get("data", {})
@@ -593,6 +647,9 @@ class MattermostAdapter(BasePlatformAdapter):
         # Ignore own messages, system posts and redeliveries.
         sender_id, post_id = post.get("user_id", ""), post.get("id", "")
         if sender_id == self._bot_user_id or post.get("type") or self._dedup.is_duplicate(post_id):
+            return
+        # Webhook posts (e.g. the GrokDigest feed) are automated output, never a run trigger or reaction target.
+        if (post.get("props") or {}).get("from_webhook"):
             return
         channel_id, is_dm = post.get("channel_id", ""), data.get("channel_type", "O") == "D"
         message_text = post.get("message", "")
@@ -630,10 +687,46 @@ class MattermostAdapter(BasePlatformAdapter):
             user_id=sender_id, user_name=data.get("sender_name", "").lstrip("@") or sender_id,
             thread_id=thread_id, message_id=post_id, is_bot=is_bot)
         from gateway.platforms.base import resolve_channel_prompt
+        channel_prompt = resolve_channel_prompt(self.config.extra, channel_id, None)
+        if not is_dm:
+            # Let the model stay silent on channel posts that need no reply (the gateway suppresses NO_REPLY).
+            judge_note = ("You may choose to stay silent on a channel message that needs no reply. If so, respond "
+                          "with exactly NO_REPLY and nothing else; the gateway will suppress it.")
+            channel_prompt = f"{channel_prompt}\n\n{judge_note}" if channel_prompt else judge_note
+        self._last_inbound_by_chat[channel_id] = post_id
+        if self._ack_emoji:  # 👀 "seen" ack; the threaded reply is the completion signal
+            try:
+                await self._api_post(
+                    "reactions", {"user_id": self._bot_user_id, "post_id": post_id, "emoji_name": self._ack_emoji})
+                self._reacted_emoji_by_post[post_id] = self._ack_emoji
+            except Exception as exc:  # best-effort; never block the message
+                logger.debug("Mattermost: ack reaction failed: %s", exc)
         await self.handle_message(MessageEvent(
             text=message_text, message_type=msg_type, source=source, raw_message=post, message_id=post_id,
-            media_urls=media_urls, media_types=media_types,
-            channel_prompt=resolve_channel_prompt(self.config.extra, channel_id, None)))
+            media_urls=media_urls, media_types=media_types, channel_prompt=channel_prompt))
+
+    async def _handle_ws_reaction_event(self, event: dict[str, Any]) -> None:
+        """Forward human reaction_added/removed WS events to the shared reaction hook (e.g. tickable checklists)."""
+        try:
+            reaction = json.loads(event.get("data", {}).get("reaction") or "{}")
+        except (json.JSONDecodeError, TypeError):
+            return
+        user_id, post_id = reaction.get("user_id", ""), reaction.get("post_id", "")
+        emoji_name, channel_id = reaction.get("emoji_name", ""), reaction.get("channel_id", "")
+        if not (post_id and user_id and emoji_name) or user_id == self._bot_user_id:
+            return  # incomplete, or the bot's own ack
+        handler = getattr(self, "_reaction_handler", None)
+        if handler is None:
+            return
+        action = "removed" if event.get("event") == "reaction_removed" else "added"
+        try:
+            await handler({
+                "platform": "mattermost", "event_name": f"reaction:{action}", "reaction": emoji_name,
+                "user_id": user_id, "item_user_id": None, "item_type": "message", "channel_id": channel_id,
+                "message_ts": post_id, "team_id": None, "event_ts": str(reaction.get("create_at", "")),
+                "post_id": post_id, "raw_event": event})
+        except Exception:  # hook contract is non-blocking
+            logger.debug("[Mattermost] reaction hook forwarding failed", exc_info=True)
 
 
 # --- Plugin standalone-send (out-of-process cron delivery via Mattermost REST) ---

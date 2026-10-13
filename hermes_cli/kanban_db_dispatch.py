@@ -2178,16 +2178,18 @@ def _dispatch_once_locked(
         conn, result, stale_timeout_seconds=stale_timeout_seconds,
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
     )
+    # Enumerate lanes before the budget/pressure gate: an empty board has no work to defer, so sampling
+    # memory pressure would only log a false-actionable warning every tick. Review rows are enumerated up
+    # front so the budget split can see whether review work exists at all.
+    ready_rows = _lane_rows(conn, "ready")
+    review_rows = _lane_rows(conn, "review") if review_dispatch_enabled() else []
+    if not ready_rows and not review_rows:
+        return result
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
     if not may_spawn:
         return result
-
-    ready_rows = _lane_rows(conn, "ready")
-    # Review rows are enumerated up front so the budget split can see whether
-    # review work exists at all.
-    review_rows = _lane_rows(conn, "review") if review_dispatch_enabled() else []
     # Per-profile cap. Deferred tasks go to skipped_per_profile_capped, not
     # skipped_unassigned — "busy, retry later" differs from "needs routing".
     # Resolved BEFORE the review reservation so the reservation can see which

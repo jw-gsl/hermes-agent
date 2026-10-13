@@ -106,6 +106,18 @@ def _pressure_sample(level: str) -> dict:
     return {"mem_available_kib": total // 2, "mem_total_kib": total}
 
 
+def test_dispatch_empty_board_skips_pressure_probe(kanban_home, monkeypatch):
+    """No queued work means there is no spawn to gate and no warning to emit."""
+    monkeypatch.setattr(
+        kbd, "_memory_pressure_level", lambda: pytest.fail("empty board should not sample memory pressure")
+    )
+    with kbc.connect() as conn:
+        res = kbd.dispatch_once(conn, spawn_fn=lambda *a, **k: 42)
+
+    assert not res.spawned
+    assert res.memory_pressure is None
+
+
 def test_dispatch_spawns_nothing_under_critical_pressure(
     kanban_home, all_assignees_spawnable, monkeypatch,
 ):

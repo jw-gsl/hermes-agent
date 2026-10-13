@@ -22,9 +22,14 @@ _CRITICAL_AVAILABLE_FRACTION = 0.05  # < 5% of MemTotal
 _ELEVATED_AVAILABLE_KIB = 128 * 1024  # < 128 MiB available
 _ELEVATED_AVAILABLE_FRACTION = 0.15  # < 15% of MemTotal
 PRESSURE_CRITICAL = "critical"
+# Percentage-only thresholds mislead on large unified-memory hosts (5% of a 128 GiB DGX Spark is >6 GiB), so a
+# low fraction only counts below an absolute cap matching the Kanban dispatcher's 512 MiB/worker, 8-worker
+# estimate: under one worker of headroom is critical, under a full pool elevated.  The KiB floors stay unconditional.
+_CRITICAL_FRACTION_MAX_AVAILABLE_KIB = 512 * 1024  # 1 worker
+_ELEVATED_FRACTION_MAX_AVAILABLE_KIB = 4096 * 1024  # 8 workers
 _PRESSURE_TIERS = (  # order-sensitive: worst first
-    (PRESSURE_CRITICAL, _CRITICAL_AVAILABLE_KIB, _CRITICAL_AVAILABLE_FRACTION),
-    ("elevated", _ELEVATED_AVAILABLE_KIB, _ELEVATED_AVAILABLE_FRACTION),
+    (PRESSURE_CRITICAL, _CRITICAL_AVAILABLE_KIB, _CRITICAL_AVAILABLE_FRACTION, _CRITICAL_FRACTION_MAX_AVAILABLE_KIB),
+    ("elevated", _ELEVATED_AVAILABLE_KIB, _ELEVATED_AVAILABLE_FRACTION, _ELEVATED_FRACTION_MAX_AVAILABLE_KIB),
 )
 # Every level ``classify_pressure`` (and so ``collect_memory_status``'s ``pressure``) can return.
 PRESSURE_LEVELS = ("ok", *(tier[0] for tier in _PRESSURE_TIERS), "unknown")
@@ -58,8 +63,8 @@ def classify_pressure(available_kib: Any, total_kib: Any) -> str:
     if available is None:
         return "unknown"
     fraction = available / total if total else None
-    for level, kib_floor, frac_floor in _PRESSURE_TIERS:
-        if available < kib_floor or (fraction is not None and fraction < frac_floor):
+    for level, kib_floor, frac_floor, frac_cap in _PRESSURE_TIERS:
+        if available < kib_floor or (fraction is not None and fraction < frac_floor and available < frac_cap):
             return level
     return "ok"
 

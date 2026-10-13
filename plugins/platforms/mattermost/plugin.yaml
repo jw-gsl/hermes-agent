@@ -43,6 +43,10 @@ optional_env:
     description: "Comma-separated channel IDs where @mention is not required."
     prompt: "Free-response channel IDs (comma-separated)"
     password: false
+  - name: MATTERMOST_ACK_EMOJI
+    description: "Emoji name reacted to each inbound message as a seen/working ack (empty = off). e.g. eyes, wave, hourglass_flowing_sand."
+    prompt: "Ack-emoji (reaction) name"
+    password: false
   - name: MATTERMOST_ALLOWED_CHANNELS
     description: "If set, the bot only responds in these channels (whitelist)."
     prompt: "Allowed channel IDs (comma-separated)"
